@@ -1,0 +1,308 @@
+/**
+ * Royal Public School - Online Admission Portal Backend (server.js)
+ * Stack: Node.js, Express, PostgreSQL (pg), Razorpay Webhook, JWT Auth
+ */
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const crypto = require('crypto');
+const { Pool } = require('pg');
+const jwt = require('jsonwebtoken');
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+const JWT_SECRET = process.env.JWT_SECRET || 'change_this_secret_in_production';
+const RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || 'change_this_webhook_secret';
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
+});
+
+// Middleware
+app.use(cors());
+app.use('/api/payments/webhook', express.raw({ type: 'application/json' }));
+app.use(express.json());
+
+// Fee Constants (Session 2027-28)
+const FEES = {
+  FORM_FEE: 500,          // Non-refundable
+  TOTAL_A: 2500,          // Form (500) + Admission (1000) + Caution (1000)
+  TOTAL_B: 6100,          // Annual charges
+  TOTAL_AB: 8600,         // Total A + B
+  EXAM_FEE: 200,          // Per exam (3 exams/year)
+  LATE_FEE_PER_MONTH: 50, // After 10th of the month
+};
+
+// Discount Calculator (Sibling 10% and Twin 25% are mutually exclusive)
+function calculateFee(baseAmount, discountType = 'NONE', lateMonths = 0) {
+  let discountRate = 0;
+  if (discountType === 'SIBLING_10') discountRate = 0.10;
+  else if (discountType === 'TWIN_25') discountRate = 0.25;
+  else if (discountType === 'ADVANCE_10') discountRate = 0.10;
+
+  const discountAmount = Math.round(baseAmount * discountRate * 100) / 100;
+  const lateFee = lateMonths * FEES.LATE_FEE_PER_MONTH;
+  const netAmount = Math.max(0, baseAmount - discountAmount + lateFee);
+  return { baseAmount, discountAmount, lateFee, netAmount };
+}
+
+// RBAC Auth Middleware
+function requireAuth(roles = []) {
+  return (req, res, next) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'Unauthorized: Missing token' });
+    }
+    try {
+      const payload = jwt.verify(authHeader.slice(7), JWT_SECRET);
+      if (roles.length && !roles.includes(payload.role)) {
+        return res.status(403).json({ error: 'Forbidden: Insufficient role' });
+      }
+      req.admin = payload;
+      return next();
+    } catch {
+      return res.status(401).json({ error: 'Unauthorized: Invalid token' });
+    }
+  };
+}
+
+// Health Check
+app.get('/api/health', async (_req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ status: 'ok', school: 'Royal Public School', session: '2027-28' });
+  } catch (err) {
+    res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+// ============================================================================
+// 1. CLASSES & SEAT MATRIX
+// ============================================================================
+app.get('/api/classes', async (_req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT class_id, class_code, class_name, monthly_fee, total_seats, reserved_seats,
+              (total_seats - reserved_seats) AS available_seats, is_open
+       FROM classes ORDER BY monthly_fee ASC`
+    );
+    res.json({ fees: FEES, classes: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================================================
+// 2. DYNAMIC NOTICE BOARD
+// ============================================================================
+app.get('/api/notices', async (req, res) => {
+  try {
+    const { category } = req.query;
+    const params = [];
+    let query = 'SELECT * FROM notices';
+    if (category && ['Admission', 'Exam', 'Holiday', 'General'].includes(category)) {
+      query += ' WHERE category = $1';
+      params.push(category);
+    }
+    query += ' ORDER BY is_pinned DESC, published_date DESC';
+    const { rows } = await pool.query(query, params);
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/notices', requireAuth(['SUPER_ADMIN', 'ADMISSION_OFFICER']), async (req, res) => {
+  try {
+    const { title, category, description, pdf_url, is_pinned = false } = req.body;
+    const { rows } = await pool.query(
+      `INSERT INTO notices (title, category, description, pdf_url, is_pinned, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [title, category, description, pdf_url || null, is_pinned, req.admin.admin_id]
+    );
+    res.status(201).json(rows[0]);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ============================================================================
+// 3. ONLINE ADMISSION APPLICATIONS
+// ============================================================================
+app.post('/api/applications', async (req, res) => {
+  try {
+    const {
+      class_id, student_name, dob, gender,
+      parent_name, parent_phone, parent_email, address, discount_type = 'NONE',
+    } = req.body;
+
+    const appNo = 'RPS-' + Date.now().toString().slice(-8);
+    const { rows } = await pool.query(
+      `INSERT INTO applications
+       (application_no, class_id, student_name, dob, gender, parent_name, parent_phone, parent_email, address, discount_type, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'SUBMITTED')
+       RETURNING *`,
+      [appNo, class_id, student_name, dob, gender, parent_name, parent_phone, parent_email || null, address, discount_type]
+    );
+    res.status(201).json(rows[0]);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/applications/:applicationNo', async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT a.*, c.class_name, c.monthly_fee
+       FROM applications a
+       JOIN classes c ON c.class_id = a.class_id
+       WHERE a.application_no = $1`,
+      [req.params.applicationNo]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Application not found' });
+    res.json(rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Admin: Approve Application & Reserve Seat Atomically
+app.patch('/api/admin/applications/:id/verify', requireAuth(['SUPER_ADMIN', 'ADMISSION_OFFICER']), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { status, remarks } = req.body;
+    await client.query('BEGIN');
+
+    const { rows: appRows } = await client.query(
+      'SELECT * FROM applications WHERE application_id = $1 FOR UPDATE',
+      [req.params.id]
+    );
+    if (!appRows.length) throw new Error('Application not found');
+    const application = appRows[0];
+
+    if (status === 'SEAT_CONFIRMED' && application.status !== 'SEAT_CONFIRMED') {
+      const seatUpdate = await client.query(
+        `UPDATE classes
+         SET reserved_seats = reserved_seats + 1
+         WHERE class_id = $1 AND reserved_seats < total_seats
+         RETURNING *`,
+        [application.class_id]
+      );
+      if (!seatUpdate.rows.length) {
+        throw new Error('No seats available in this class');
+      }
+    }
+
+    const { rows } = await client.query(
+      `UPDATE applications
+       SET status = $1, remarks = $2, reviewed_by = $3, reviewed_at = NOW(), updated_at = NOW()
+       WHERE application_id = $4 RETURNING *`,
+      [status, remarks || null, req.admin.admin_id, req.params.id]
+    );
+
+    await client.query(
+      `INSERT INTO audit_logs (admin_id, action, entity_type, entity_id, details)
+       VALUES ($1, $2, 'APPLICATION', $3, $4)`,
+      [req.admin.admin_id, 'UPDATE_STATUS', req.params.id, JSON.stringify({ status, remarks })]
+    );
+
+    await client.query('COMMIT');
+    res.json(rows[0]);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(400).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// ============================================================================
+// 4. PAYMENTS & WEBHOOK (Razorpay)
+// ============================================================================
+app.post('/api/payments/create-order', async (req, res) => {
+  try {
+    const { application_id, payment_type = 'FORM_FEE', discount_type = 'NONE', late_months = 0 } = req.body;
+    const baseAmount = payment_type === 'ADMISSION_TOTAL_AB' ? FEES.TOTAL_AB
+      : payment_type === 'EXAM_FEE' ? FEES.EXAM_FEE
+      : FEES.FORM_FEE;
+
+    const calc = calculateFee(baseAmount, payment_type === 'FORM_FEE' ? 'NONE' : discount_type, late_months);
+    const orderId = 'order_' + crypto.randomBytes(8).toString('hex');
+
+    const { rows } = await pool.query(
+      `INSERT INTO payments
+       (application_id, gateway, gateway_order_id, payment_type, base_amount, discount_amount, late_fee, net_amount, status)
+       VALUES ($1, 'RAZORPAY', $2, $3, $4, $5, $6, $7, 'CREATED')
+       RETURNING *`,
+      [application_id, orderId, payment_type, calc.baseAmount, calc.discountAmount, calc.lateFee, calc.netAmount]
+    );
+    res.status(201).json(rows[0]);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/payments/webhook', async (req, res) => {
+  const signature = req.headers['x-razorpay-signature'];
+  const expected = crypto
+    .createHmac('sha256', RAZORPAY_WEBHOOK_SECRET)
+    .update(req.body)
+    .digest('hex');
+
+  if (signature !== expected) {
+    return res.status(400).json({ error: 'Invalid webhook signature' });
+  }
+
+  const event = JSON.parse(req.body.toString());
+  if (event.event === 'payment.captured') {
+    const entity = event.payload.payment.entity;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `UPDATE payments
+         SET status = 'SUCCESS', gateway_payment_id = $1, webhook_payload = $2, paid_at = NOW()
+         WHERE gateway_order_id = $3 RETURNING *`,
+        [entity.id, JSON.stringify(event), entity.order_id]
+      );
+      if (rows.length) {
+        const payment = rows[0];
+        const receiptNo = 'RCPT-' + Date.now().toString().slice(-8);
+        await client.query(
+          `INSERT INTO receipts (receipt_no, payment_id, application_id)
+           VALUES ($1, $2, $3) ON CONFLICT (payment_id) DO NOTHING`,
+          [receiptNo, payment.payment_id, payment.application_id]
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      return res.status(500).json({ error: err.message });
+    } finally {
+      client.release();
+    }
+  }
+  res.json({ received: true });
+});
+
+// ============================================================================
+// 5. CONTACT INQUIRIES
+// ============================================================================
+app.post('/api/inquiries', async (req, res) => {
+  try {
+    const { parent_name, phone, email, message } = req.body;
+    const { rows } = await pool.query(
+      `INSERT INTO inquiries (parent_name, phone, email, message)
+       VALUES ($1, $2, $3, $4) RETURNING *`,
+      [parent_name, phone, email || null, message]
+    );
+    res.status(201).json(rows[0]);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`Royal Public School Admission API running on port ${PORT}`);
+});
